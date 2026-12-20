@@ -15,11 +15,9 @@ if [[ -r "$THEME_LIB" ]]; then
 else
     EMBER=$'\033[38;5;208m'
     FORGED_ORANGE=$'\033[38;5;166m'
-    ASH=$'\033[38;5;254m'
     SMOKE=$'\033[38;5;242m'
     SAGE=$'\033[38;5;71m'
     MOLTEN_RED=$'\033[38;5;196m'
-    BOLD=$'\033[1m'
     RESET=$'\033[0m'
     print_cinder_banner() { printf '%sCINDER OS%s\n' "$EMBER" "$RESET"; }
     cinder_rule() { printf '%s------------------------------------------------------------%s\n' "$SMOKE" "$RESET"; }
