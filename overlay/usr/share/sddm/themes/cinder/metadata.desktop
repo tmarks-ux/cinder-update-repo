@@ -1,0 +1,16 @@
+[SddmGreeterTheme]
+Name=Cinder OS
+Description=Restrained dark fantasy login theme for Cinder OS (Bonfire-at-Rest)
+Author=Cinder OS
+Copyright=(c) Cinder OS
+License=MIT
+Type=sddm-theme
+Version=1.0
+Website=
+Screenshot=
+MainScript=Main.qml
+ConfigFile=theme.conf
+TranslationsDirectory=translations
+Theme-Id=cinder
+Theme-API=2.0
+QtVersion=6

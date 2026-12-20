@@ -1,0 +1,10 @@
+*.iso
+*.iso.sha256
+*.img
+*.sfs
+*.tar.zst
+*.tar.zst.sha256
+dist/
+SHA256SUMS
+manifest.json
+.DS_Store

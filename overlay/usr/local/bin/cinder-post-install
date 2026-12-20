@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Cinder OS — Target System Post-Install Hook (/usr/local/bin/cinder-post-install)
+# Applies Cinder OS branding, silent media, SDDM theme, Plymouth boot splash,
+# KDE Plasma splash/wallpaper defaults, gaming tuning, and systemd services
+# into the installed target root (default: /mnt).
+# ==============================================================================
+
+set -euo pipefail
+
+THEME_LIB="/usr/lib/cinder/theme.sh"
+if [[ -r "$THEME_LIB" ]]; then
+    # shellcheck source=/dev/null
+    source "$THEME_LIB"
+else
+    EMBER=$'\033[38;5;208m'
+    FORGED_ORANGE=$'\033[38;5;166m'
+    ASH=$'\033[38;5;254m'
+    SMOKE=$'\033[38;5;242m'
+    SAGE=$'\033[38;5;71m'
+    MOLTEN_RED=$'\033[38;5;196m'
+    BOLD=$'\033[1m'
+    RESET=$'\033[0m'
+    print_cinder_banner() { printf '%sCINDER OS%s\n' "$EMBER" "$RESET"; }
+    cinder_rule() { printf '%s------------------------------------------------------------%s\n' "$SMOKE" "$RESET"; }
+    cinder_ok()   { printf '%s[  OK  ]%s %s\n' "$SAGE" "$RESET" "$*"; }
+    cinder_info() { printf '%s[ INFO ]%s %s\n' "$EMBER" "$RESET" "$*"; }
+    cinder_warn() { printf '%s[ WARN ]%s %s\n' "$FORGED_ORANGE" "$RESET" "$*"; }
+    cinder_err()  { printf '%s[ FAIL ]%s %s\n' "$MOLTEN_RED" "$RESET" "$*" >&2; }
+fi
+
+TARGET="/mnt"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target)
+            [[ $# -ge 2 ]] || { cinder_err "--target requires a mountpoint path"; exit 1; }
+            TARGET="$2"
+            shift 2
+            ;;
+        -h|--help)
+            printf 'Usage: sudo cinder-post-install [--target /mnt | /mnt]\n'
+            exit 0
+            ;;
+        /*)
+            TARGET="$1"
+            shift
+            ;;
+        *)
+            cinder_err "Unknown argument: $1"
+            exit 1
+            ;;
+    esac
+done
+
+if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    cinder_err "cinder-post-install must be run as root."
+    exit 1
+fi
+
+if [[ ! -d "${TARGET}/etc" ]]; then
+    cinder_err "Target root '${TARGET}/etc' is not mounted."
+    exit 1
+fi
+
+# --- Helper Functions ---
+ensure_plymouth_mkinitcpio_hook() {
+    local conf="$1"
+    [[ -f "$conf" ]] || return 0
+
+    local hooks_line
+    hooks_line="$(grep -E '^[[:space:]]*HOOKS=\(' "$conf" | tail -n 1 || true)"
+    if [[ -z "$hooks_line" ]]; then
+        cinder_warn "No HOOKS=(...) line found in $conf; skipping plymouth hook."
+        return 0
+    fi
+
+    if [[ "$hooks_line" =~ (^|[[:space:]\(])plymouth([[:space:]\)]|$) ]]; then
+        cinder_ok "mkinitcpio.conf already contains plymouth hook"
+        return 0
+    fi
+
+    if [[ "$hooks_line" =~ (^|[[:space:]\(])systemd([[:space:]\)]|$) ]]; then
+        sed -i -E '/^[[:space:]]*HOOKS=\(/ s/\bsystemd\b/systemd plymouth/' "$conf"
+        cinder_ok "Inserted plymouth hook after systemd in $conf"
+    elif [[ "$hooks_line" =~ (^|[[:space:]\(])udev([[:space:]\)]|$) ]]; then
+        sed -i -E '/^[[:space:]]*HOOKS=\(/ s/\budev\b/udev plymouth/' "$conf"
+        cinder_ok "Inserted plymouth hook after udev in $conf"
+    else
+        cinder_warn "Neither systemd nor udev found in HOOKS=(...) of $conf; skipping plymouth hook."
+    fi
+}
+
+ensure_grub_cmdline_tokens() {
+    local grub_file="$1"
+    shift
+    [[ -f "$grub_file" ]] || return 0
+
+    local current_line current_val new_val token
+    current_line="$(grep -E '^[[:space:]]*GRUB_CMDLINE_LINUX_DEFAULT=' "$grub_file" | tail -n 1 || true)"
+
+    if [[ -z "$current_line" ]]; then
+        new_val="$*"
+        printf '\nGRUB_CMDLINE_LINUX_DEFAULT="%s"\n' "$new_val" >> "$grub_file"
+        cinder_ok "Added GRUB_CMDLINE_LINUX_DEFAULT=\"$new_val\""
+        return 0
+    fi
+
+    current_val="${current_line#*=}"
+    current_val="${current_val#\"}"
+    current_val="${current_val%\"}"
+    current_val="${current_val#\'}"
+    current_val="${current_val%\'}"
+
+    new_val="$current_val"
+    for token in "$@"; do
+        if [[ ! " $new_val " =~ [[:space:]]${token}[[:space:]] ]]; then
+            new_val="${new_val:+${new_val} }${token}"
+        fi
+    done
+
+    if [[ "$new_val" != "$current_val" ]]; then
+        sed -i -E "s|^[[:space:]]*GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"${new_val}\"|" "$grub_file"
+        cinder_ok "Updated GRUB_CMDLINE_LINUX_DEFAULT to \"${new_val}\""
+    fi
+}
+
+ensure_grub_theme() {
+    local grub_file="$1"
+    local theme_path="$2"
+    [[ -f "$grub_file" ]] || return 0
+
+    if grep -Eq '^[[:space:]]*GRUB_THEME=' "$grub_file"; then
+        sed -i -E "s|^[[:space:]]*GRUB_THEME=.*|GRUB_THEME=\"${theme_path}\"|" "$grub_file"
+    elif grep -Eq '^[[:space:]]*#[[:space:]]*GRUB_THEME=' "$grub_file"; then
+        sed -i -E "0,/^[[:space:]]*#[[:space:]]*GRUB_THEME=/s|^[[:space:]]*#[[:space:]]*GRUB_THEME=.*|GRUB_THEME=\"${theme_path}\"|" "$grub_file"
+    else
+        printf '\nGRUB_THEME="%s"\n' "$theme_path" >> "$grub_file"
+    fi
+    cinder_ok "Configured GRUB_THEME=\"${theme_path}\""
+}
+
+ensure_multilib_pacman_conf() {
+    local pacman_conf="$1"
+    [[ -f "$pacman_conf" ]] || return 0
+
+    if grep -Eq '^[[:space:]]*\[multilib\][[:space:]]*$' "$pacman_conf"; then
+        cinder_ok "[multilib] already enabled in $pacman_conf"
+    elif grep -Eq '^[[:space:]]*#[[:space:]]*\[multilib\][[:space:]]*$' "$pacman_conf"; then
+        sed -i '/^[[:space:]]*#[[:space:]]*\[multilib\][[:space:]]*$/{s/^[[:space:]]*#[[:space:]]*//;n;s/^[[:space:]]*#[[:space:]]*//}' "$pacman_conf"
+        cinder_ok "Uncommented [multilib] in $pacman_conf"
+    else
+        printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> "$pacman_conf"
+        cinder_ok "Appended [multilib] to $pacman_conf"
+    fi
+}
+
+cinder_info "Applying Cinder OS post-install configuration to ${TARGET}..."
+
+# 1. CLI tools & shared theme library
+for bin in cinder cinder-update cinder-apply-plasma-wallpaper; do
+    if [[ -f "/usr/local/bin/${bin}" ]]; then
+        install -Dm755 "/usr/local/bin/${bin}" "${TARGET}/usr/local/bin/${bin}"
+    fi
+done
+if [[ -d /usr/lib/cinder ]]; then
+    mkdir -p "${TARGET}/usr/lib/cinder"
+    cp -a /usr/lib/cinder/. "${TARGET}/usr/lib/cinder/"
+fi
+cinder_ok "Installed Cinder CLI tools and helpers"
+if [[ -f /etc/cinder/update.conf ]]; then
+    install -Dm644 /etc/cinder/update.conf "${TARGET}/etc/cinder/update.conf"
+fi
+
+# 2. Branding assets & OS identity
+if [[ -d /etc/cinder/branding ]]; then
+    mkdir -p "${TARGET}/etc/cinder/branding"
+    cp -a /etc/cinder/branding/. "${TARGET}/etc/cinder/branding/"
+    for bf in os-release lsb-release issue motd; do
+        if [[ -f "/etc/cinder/branding/${bf}" ]]; then
+            install -Dm644 "/etc/cinder/branding/${bf}" "${TARGET}/etc/${bf}"
+        fi
+    done
+fi
+
+# 3. Silent Cinder OS media, wallpapers & KDE Plasma splash
+if [[ -d /usr/share/cinder-os/media ]]; then
+    mkdir -p "${TARGET}/usr/share/cinder-os/media"
+    cp -a /usr/share/cinder-os/media/. "${TARGET}/usr/share/cinder-os/media/"
+    cinder_ok "Installed silent Cinder OS media assets"
+fi
+
+for wp_dir in /usr/share/wallpapers/Cinder /usr/share/wallpapers/cinder; do
+    if [[ -d "$wp_dir" ]]; then
+        mkdir -p "${TARGET}${wp_dir}"
+        cp -a "${wp_dir}/." "${TARGET}${wp_dir}/"
+    fi
+done
+
+if [[ -d /usr/share/plasma/look-and-feel/org.cinderos.desktop ]]; then
+    mkdir -p "${TARGET}/usr/share/plasma/look-and-feel/org.cinderos.desktop"
+    cp -a /usr/share/plasma/look-and-feel/org.cinderos.desktop/. "${TARGET}/usr/share/plasma/look-and-feel/org.cinderos.desktop/"
+    cinder_ok "Installed KDE Plasma ksplashqml theme (org.cinderos.desktop)"
+fi
+
+# 4. SDDM Theme (Bonfire-at-Rest, no liveuser autologin copied)
+if [[ -d /usr/share/sddm/themes/cinder ]]; then
+    mkdir -p "${TARGET}/usr/share/sddm/themes/cinder"
+    cp -a /usr/share/sddm/themes/cinder/. "${TARGET}/usr/share/sddm/themes/cinder/"
+fi
+install -d -m 755 "${TARGET}/etc/sddm.conf.d"
+if [[ -f /etc/sddm.conf.d/10-cinder.conf ]]; then
+    install -Dm644 /etc/sddm.conf.d/10-cinder.conf "${TARGET}/etc/sddm.conf.d/10-cinder.conf"
+else
+    printf '[Theme]\nCurrent=cinder\n' > "${TARGET}/etc/sddm.conf.d/10-cinder.conf"
+    chmod 644 "${TARGET}/etc/sddm.conf.d/10-cinder.conf"
+fi
+if [[ -f /usr/share/sddm/themes/breeze/theme.conf.user ]]; then
+    install -Dm644 /usr/share/sddm/themes/breeze/theme.conf.user "${TARGET}/usr/share/sddm/themes/breeze/theme.conf.user"
+fi
+cinder_ok "Configured SDDM theme (cinder)"
+
+# 5. Plymouth Boot Splash & initramfs
+if [[ -d /usr/share/plymouth/themes/cinder ]]; then
+    mkdir -p "${TARGET}/usr/share/plymouth/themes/cinder"
+    cp -a /usr/share/plymouth/themes/cinder/. "${TARGET}/usr/share/plymouth/themes/cinder/"
+fi
+if [[ -f /etc/plymouth/plymouthd.conf ]]; then
+    install -Dm644 /etc/plymouth/plymouthd.conf "${TARGET}/etc/plymouth/plymouthd.conf"
+fi
+if [[ -f "${TARGET}/etc/mkinitcpio.conf" ]]; then
+    ensure_plymouth_mkinitcpio_hook "${TARGET}/etc/mkinitcpio.conf"
+    if [[ -x "${TARGET}/usr/bin/mkinitcpio" ]]; then
+        cinder_info "Rebuilding initramfs in ${TARGET} (mkinitcpio -P)..."
+        arch-chroot "${TARGET}" mkinitcpio -P
+        cinder_ok "Rebuilt initramfs cleanly"
+    fi
+fi
+
+# 6. Bootloader theme & quiet splash kernel args (GRUB or systemd-boot)
+if [[ -d /usr/share/grub/themes/cinder && -f "${TARGET}/etc/default/grub" ]]; then
+    mkdir -p "${TARGET}/usr/share/grub/themes/cinder"
+    cp -a /usr/share/grub/themes/cinder/. "${TARGET}/usr/share/grub/themes/cinder/"
+    ensure_grub_cmdline_tokens "${TARGET}/etc/default/grub" quiet splash
+    ensure_grub_theme "${TARGET}/etc/default/grub" "/usr/share/grub/themes/cinder/theme.txt"
+    if [[ -x "${TARGET}/usr/bin/grub-mkconfig" ]]; then
+        arch-chroot "${TARGET}" grub-mkconfig -o /boot/grub/grub.cfg || cinder_warn "grub-mkconfig returned non-zero; check /boot/grub/grub.cfg"
+    fi
+elif [[ -d "${TARGET}/boot/loader/entries" ]]; then
+    for entry in "${TARGET}"/boot/loader/entries/*.conf; do
+        [[ -f "$entry" ]] || continue
+        if grep -Eq '^options ' "$entry" && ! grep -Eq '^options .*\bsplash\b' "$entry"; then
+            sed -i -E '/^options / s/$/ quiet splash/' "$entry"
+            cinder_ok "Added 'quiet splash' to $(basename "$entry")"
+        fi
+    done
+fi
+
+# 7. Shell, Fastfetch, KDE Plasma & ksplash defaults for /etc/skel and all created users
+if [[ -f /etc/fastfetch/config.jsonc ]]; then
+    install -Dm644 /etc/fastfetch/config.jsonc "${TARGET}/etc/fastfetch/config.jsonc"
+fi
+for skel_file in .bashrc .config/kdeglobals .config/ksplashrc; do
+    if [[ -f "/etc/skel/${skel_file}" ]]; then
+        install -Dm644 "/etc/skel/${skel_file}" "${TARGET}/etc/skel/${skel_file}"
+    fi
+done
+
+if [[ -d "${TARGET}/home" ]]; then
+    for user_home in "${TARGET}"/home/*; do
+        [[ -d "$user_home" ]] || continue
+        uname="$(basename "$user_home")"
+        [[ "$uname" == "lost+found" ]] && continue
+        for skel_file in .bashrc .config/kdeglobals .config/ksplashrc; do
+            if [[ -f "${TARGET}/etc/skel/${skel_file}" ]]; then
+                install -Dm644 "${TARGET}/etc/skel/${skel_file}" "${user_home}/${skel_file}"
+            fi
+        done
+        if arch-chroot "${TARGET}" id "$uname" >/dev/null 2>&1; then
+            arch-chroot "${TARGET}" chown -R "${uname}:${uname}" "/home/${uname}/.bashrc" "/home/${uname}/.config" 2>/dev/null || true
+            cinder_ok "Seeded Cinder OS defaults for user '${uname}'"
+        fi
+    done
+fi
+
+# 8. Multilib & Gaming Tuning
+ensure_multilib_pacman_conf "${TARGET}/etc/pacman.conf"
+if [[ -f /etc/sysctl.d/99-cinder-gaming.conf ]]; then
+    install -Dm644 /etc/sysctl.d/99-cinder-gaming.conf "${TARGET}/etc/sysctl.d/99-cinder-gaming.conf"
+fi
+if [[ -f /etc/security/limits.d/99-cinder-gaming.conf ]]; then
+    install -Dm644 /etc/security/limits.d/99-cinder-gaming.conf "${TARGET}/etc/security/limits.d/99-cinder-gaming.conf"
+fi
+
+# 9. Enable NetworkManager.service and sddm.service on the target system
+cinder_info "Enabling NetworkManager.service and sddm.service on target system..."
+if [[ -f "${TARGET}/usr/lib/systemd/system/NetworkManager.service" ]]; then
+    arch-chroot "${TARGET}" systemctl enable NetworkManager.service
+    cinder_ok "Enabled NetworkManager.service in ${TARGET}"
+else
+    cinder_warn "NetworkManager.service unit not found in ${TARGET}; install 'networkmanager' to enable it."
+fi
+
+if [[ -f "${TARGET}/usr/lib/systemd/system/sddm.service" ]]; then
+    arch-chroot "${TARGET}" systemctl enable sddm.service
+    cinder_ok "Enabled sddm.service in ${TARGET}"
+else
+    cinder_warn "sddm.service unit not found in ${TARGET}; install 'sddm' to enable it."
+fi
+
+if [[ -f "${TARGET}/usr/lib/systemd/system/graphical.target" ]]; then
+    arch-chroot "${TARGET}" systemctl set-default graphical.target 2>/dev/null || \
+        ln -sf /usr/lib/systemd/system/graphical.target "${TARGET}/etc/systemd/system/default.target"
+    cinder_ok "Pinned default.target -> /usr/lib/systemd/system/graphical.target in ${TARGET}"
+else
+    cinder_warn "graphical.target unit not found in ${TARGET}; skipping default.target pin."
+fi
+
+cinder_ok "Cinder OS post-install configuration complete!"

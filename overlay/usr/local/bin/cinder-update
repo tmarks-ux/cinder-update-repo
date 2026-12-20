@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Cinder OS — Overlay Updater (/usr/local/bin/cinder-update)
+# Fetches update.tar.zst, manifest.json, and SHA256SUMS from GitHub Releases
+# (tmarks-ux/cinder-update-repo), verifies SHA-256 + manifest before touching /,
+# backs up overwritten files to /var/lib/cinder-update/prev for --rollback,
+# validates updated scripts with bash -n, and uses case-based Plymouth/theme
+# post-apply checks.
+# ==============================================================================
+
+set -euo pipefail
+
+CLIENT_VERSION="0.8.0-rc1"
+CONF_FILE="/etc/cinder/update.conf"
+if [[ -r "$CONF_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONF_FILE"
+fi
+if [[ -z "${CINDER_UPDATE_REPO:-}" && -n "${REPO_URL:-}" ]]; then
+    _derived_repo="${REPO_URL#https://github.com/}"
+    _derived_repo="${_derived_repo%.git}"
+    CINDER_UPDATE_REPO="$_derived_repo"
+fi
+
+GITHUB_REPO="${CINDER_UPDATE_REPO:-tmarks-ux/cinder-update-repo}"
+API_URL="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
+
+WORK_DIR="/tmp/cinder-update"
+STATE_DIR="/var/lib/cinder-update"
+PREV_DIR="${STATE_DIR}/prev"
+CURRENT_VERSION_FILE="${STATE_DIR}/current_version"
+
+MODE="apply"
+
+log()  { printf '[cinder-update] %s\n' "$*"; }
+warn() { printf '[cinder-update] WARNING: %s\n' "$*" >&2; }
+err()  { printf '[cinder-update] ERROR: %s\n' "$*" >&2; }
+
+usage() {
+    cat <<USAGE
+Usage: cinder-update [OPTIONS]
+
+Options:
+  (default)     Download, verify SHA256SUMS + manifest.json, back up to
+                /var/lib/cinder-update/prev, and apply latest overlay release
+  --check       Check latest GitHub Release without modifying /
+  --version     Show client and currently installed overlay version
+  --rollback    Restore previous files from /var/lib/cinder-update/prev
+  -h, --help    Show this help message
+
+Repository: https://github.com/${GITHUB_REPO}
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check)    MODE="check"; shift ;;
+        --version)  MODE="version"; shift ;;
+        --rollback) MODE="rollback"; shift ;;
+        -h|--help)  usage; exit 0 ;;
+        *)
+            err "Unknown option: $1"
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+get_installed_version() {
+    if [[ -r "$CURRENT_VERSION_FILE" ]]; then
+        tr -d '\r\n' < "$CURRENT_VERSION_FILE"
+        return 0
+    fi
+    printf 'none'
+}
+
+require_root() {
+    if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+        err "Root privileges required (try: sudo cinder-update)."
+        exit 1
+    fi
+}
+
+fetch_latest_release() {
+    command -v curl >/dev/null 2>&1 || { err "Missing required tool: curl"; exit 1; }
+
+    local json
+    json="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$API_URL")" || {
+        err "Failed to query GitHub Releases API: ${API_URL}"
+        exit 1
+    }
+
+    if command -v jq >/dev/null 2>&1; then
+        RELEASE_TAG="$(printf '%s' "$json" | jq -r '.tag_name // empty')"
+        URL_ARCHIVE="$(printf '%s' "$json" | jq -r '.assets[] | select(.name == "update.tar.zst") | .browser_download_url' | head -n 1)"
+        URL_MANIFEST="$(printf '%s' "$json" | jq -r '.assets[] | select(.name == "manifest.json") | .browser_download_url' | head -n 1)"
+        URL_SHA256="$(printf '%s' "$json" | jq -r '.assets[] | select(.name == "SHA256SUMS") | .browser_download_url' | head -n 1)"
+    elif command -v python3 >/dev/null 2>&1; then
+        eval "$(printf '%s' "$json" | python3 -c '
+import json, shlex, sys
+data = json.load(sys.stdin)
+assets = {a.get("name", ""): a.get("browser_download_url", "") for a in data.get("assets", [])}
+print("RELEASE_TAG=" + shlex.quote(data.get("tag_name") or ""))
+print("URL_ARCHIVE=" + shlex.quote(assets.get("update.tar.zst", "")))
+print("URL_MANIFEST=" + shlex.quote(assets.get("manifest.json", "")))
+print("URL_SHA256=" + shlex.quote(assets.get("SHA256SUMS", "")))
+')"
+    else
+        err "Either jq or python3 is required to parse release metadata."
+        exit 1
+    fi
+
+    RELEASE_VERSION="${RELEASE_TAG#v}"
+}
+
+verify_manifest_json() {
+    local manifest="$1"
+    local expected_tag="$2"
+    local archive_path="$3"
+    local actual_sha
+    actual_sha="$(sha256sum "$archive_path" | awk '{print $1}')"
+
+    if command -v jq >/dev/null 2>&1; then
+        jq empty "$manifest" >/dev/null 2>&1 || { err "Invalid JSON in manifest.json"; exit 1; }
+        local m_archive m_sha m_tag
+        m_archive="$(jq -r '.archive // empty' "$manifest")"
+        m_sha="$(jq -r '.sha256 // empty' "$manifest")"
+        m_tag="$(jq -r '.tag // empty' "$manifest")"
+        [[ "$m_archive" == "update.tar.zst" ]] || { err "Unexpected manifest archive: ${m_archive}"; exit 1; }
+        [[ "$m_sha" == "$actual_sha" ]]        || { err "Manifest SHA-256 mismatch!"; exit 1; }
+        if [[ -n "$m_tag" && "$m_tag" != "$expected_tag" ]]; then
+            err "Manifest tag (${m_tag}) does not match release tag (${expected_tag})"
+            exit 1
+        fi
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$manifest" "$expected_tag" "$actual_sha" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    m = json.load(f)
+if m.get("archive") != "update.tar.zst":
+    raise SystemExit("Unexpected manifest archive")
+if m.get("sha256") != sys.argv[3]:
+    raise SystemExit("Manifest SHA-256 mismatch")
+if m.get("tag") and m.get("tag") != sys.argv[2]:
+    raise SystemExit("Manifest tag mismatch")
+PYEOF
+    fi
+    log "Verified manifest.json (tag=${expected_tag}, archive=update.tar.zst)"
+}
+
+validate_scripts() {
+    local rel path
+    local checked=0
+    local failed=0
+    for rel in "$@"; do
+        path="/${rel#./}"
+        [[ -f "$path" ]] || continue
+        case "$path" in
+            *.sh|/usr/local/bin/cinder*)
+                if head -n 1 "$path" 2>/dev/null | grep -Eq '^#!.*(ba|z)?sh'; then
+                    if bash -n "$path"; then
+                        checked=$((checked + 1))
+                    else
+                        err "Syntax check failed: ${path}"
+                        failed=$((failed + 1))
+                    fi
+                fi
+                ;;
+        esac
+    done
+    if [[ "$failed" -gt 0 ]]; then
+        err "${failed} script(s) failed bash -n! Run 'sudo cinder-update --rollback' to restore."
+        exit 1
+    fi
+    log "Validated ${checked} shell script(s) with bash -n"
+}
+
+print_post_checks() {
+    local plymouth_touched=0
+    local theme_touched=0
+    local rel
+    for rel in "$@"; do
+        case "$rel" in
+            usr/share/plymouth/*|etc/plymouth/*)
+                plymouth_touched=1
+                ;;
+            etc/sddm.conf.d/*|usr/share/sddm/*|usr/share/plasma/*|usr/share/wallpapers/*)
+                theme_touched=1
+                ;;
+        esac
+    done
+
+    if [[ "$plymouth_touched" -eq 1 ]]; then
+        log "Plymouth files updated -> rebuild initramfs when ready: sudo mkinitcpio -P"
+    fi
+    if [[ "$theme_touched" -eq 1 ]]; then
+        log "SDDM / Plasma theme files updated -> apply with: sudo systemctl restart sddm (or sudo reboot)"
+    fi
+    warn "Display session was NOT restarted automatically."
+}
+
+# ------------------------------------------------------------------------------
+# --version
+# ------------------------------------------------------------------------------
+if [[ "$MODE" == "version" ]]; then
+    printf 'cinder-update client: v%s\n' "$CLIENT_VERSION"
+    printf 'installed overlay:    %s\n' "$(get_installed_version)"
+    printf 'repository:           https://github.com/%s\n' "$GITHUB_REPO"
+    exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# --check
+# ------------------------------------------------------------------------------
+if [[ "$MODE" == "check" ]]; then
+    installed="$(get_installed_version)"
+    log "Checking latest release from ${GITHUB_REPO}..."
+    fetch_latest_release
+    if [[ -z "$RELEASE_TAG" ]]; then
+        warn "No published GitHub Releases found for ${GITHUB_REPO}."
+        exit 0
+    fi
+    printf '  Installed overlay: %s\n' "$installed"
+    printf '  Latest release:    %s (tag: %s)\n' "$RELEASE_VERSION" "$RELEASE_TAG"
+    if [[ -n "$URL_ARCHIVE" && -n "$URL_MANIFEST" && -n "$URL_SHA256" ]]; then
+        printf '  Assets:            update.tar.zst, manifest.json, SHA256SUMS\n'
+    else
+        warn "Release ${RELEASE_TAG} is missing one or more required assets."
+    fi
+    if [[ "$installed" == "$RELEASE_VERSION" ]]; then
+        log "Already up to date (${installed})."
+    else
+        log "Update available: ${installed} -> ${RELEASE_VERSION} (run: sudo cinder-update)"
+    fi
+    exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# --rollback
+# ------------------------------------------------------------------------------
+if [[ "$MODE" == "rollback" ]]; then
+    require_root
+    if [[ ! -d "${PREV_DIR}/files" ]]; then
+        err "No rollback backup found at ${PREV_DIR}."
+        exit 1
+    fi
+
+    log "Restoring previous overlay files from ${PREV_DIR}..."
+    RESTORED=()
+    while IFS= read -r -d '' src; do
+        rel="${src#${PREV_DIR}/files/}"
+        dst="/${rel}"
+        mkdir -p "$(dirname "$dst")"
+        cp -a "$src" "$dst"
+        RESTORED+=("$rel")
+    done < <(find "${PREV_DIR}/files" -mindepth 1 \( -type f -o -type l \) -print0)
+
+    if [[ -f "${PREV_DIR}/NEW_FILES.list" ]]; then
+        while IFS= read -r rel; do
+            [[ -n "$rel" ]] || continue
+            rm -f "/${rel#./}"
+        done < "${PREV_DIR}/NEW_FILES.list"
+    fi
+
+    if [[ -f "${PREV_DIR}/previous_version" ]]; then
+        cp -f "${PREV_DIR}/previous_version" "$CURRENT_VERSION_FILE"
+    fi
+
+    if [[ "${#RESTORED[@]}" -gt 0 ]]; then
+        validate_scripts "${RESTORED[@]}"
+        print_post_checks "${RESTORED[@]}"
+    fi
+
+    log "Rollback complete (${#RESTORED[@]} file(s) restored)."
+    exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# apply (default)
+# ------------------------------------------------------------------------------
+require_root
+for cmd in curl tar zstd sha256sum bash; do
+    command -v "$cmd" >/dev/null 2>&1 || { err "Missing required tool: ${cmd}"; exit 1; }
+done
+
+installed="$(get_installed_version)"
+log "Fetching latest release from ${GITHUB_REPO}..."
+fetch_latest_release
+
+[[ -n "$RELEASE_TAG" ]]  || { err "No published release found at ${API_URL}"; exit 1; }
+[[ -n "$URL_ARCHIVE" ]]  || { err "Release ${RELEASE_TAG} missing update.tar.zst"; exit 1; }
+[[ -n "$URL_MANIFEST" ]] || { err "Release ${RELEASE_TAG} missing manifest.json"; exit 1; }
+[[ -n "$URL_SHA256" ]]   || { err "Release ${RELEASE_TAG} missing SHA256SUMS"; exit 1; }
+
+rm -rf "$WORK_DIR"
+mkdir -p "$WORK_DIR"
+chmod 700 "$WORK_DIR"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+log "Downloading update.tar.zst, manifest.json, and SHA256SUMS (${RELEASE_TAG})..."
+curl -fsSL -o "${WORK_DIR}/update.tar.zst" "$URL_ARCHIVE"
+curl -fsSL -o "${WORK_DIR}/manifest.json"  "$URL_MANIFEST"
+curl -fsSL -o "${WORK_DIR}/SHA256SUMS"     "$URL_SHA256"
+
+log "Verifying SHA256SUMS before touching /..."
+(cd "$WORK_DIR" && sha256sum -c SHA256SUMS)
+verify_manifest_json "${WORK_DIR}/manifest.json" "$RELEASE_TAG" "${WORK_DIR}/update.tar.zst"
+
+# Validate archive members (reject traversal, leading /, or /home/)
+MEMBERS=()
+while IFS= read -r entry; do
+    clean="${entry#./}"
+    [[ -z "$clean" || "$clean" == "." ]] && continue
+    case "$clean" in
+        /*|*..*|home|home/*)
+            err "Refusing to extract unsafe archive path: ${entry}"
+            exit 1
+            ;;
+        */)
+            continue
+            ;;
+    esac
+    MEMBERS+=("$clean")
+done < <(tar --zstd -tf "${WORK_DIR}/update.tar.zst")
+
+[[ "${#MEMBERS[@]}" -gt 0 ]] || { err "update.tar.zst contains no files."; exit 1; }
+
+# Snapshot existing targets into /var/lib/cinder-update/prev
+rm -rf "$PREV_DIR"
+mkdir -p "${PREV_DIR}/files"
+printf '%s\n' "$installed" > "${PREV_DIR}/previous_version"
+: > "${PREV_DIR}/NEW_FILES.list"
+
+BACKED_UP=0
+for rel in "${MEMBERS[@]}"; do
+    target="/${rel}"
+    if [[ -e "$target" || -L "$target" ]]; then
+        mkdir -p "${PREV_DIR}/files/$(dirname "$rel")"
+        cp -a "$target" "${PREV_DIR}/files/${rel}"
+        BACKED_UP=$((BACKED_UP + 1))
+    else
+        printf '%s\n' "$rel" >> "${PREV_DIR}/NEW_FILES.list"
+    fi
+done
+log "Backed up ${BACKED_UP} existing target file(s) -> ${PREV_DIR}"
+
+log "Extracting update.tar.zst onto /..."
+tar --zstd -xpf "${WORK_DIR}/update.tar.zst" -C /
+log "Extracted ${#MEMBERS[@]} file(s)."
+
+validate_scripts "${MEMBERS[@]}"
+
+mkdir -p "$STATE_DIR"
+printf '%s\n' "$RELEASE_VERSION" > "$CURRENT_VERSION_FILE"
+
+print_post_checks "${MEMBERS[@]}"
+log "Cinder OS overlay updated to ${RELEASE_TAG}!"
