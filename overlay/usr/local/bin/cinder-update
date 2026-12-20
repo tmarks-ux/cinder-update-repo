@@ -248,7 +248,7 @@ if [[ "$MODE" == "rollback" ]]; then
     log "Restoring previous overlay files from ${PREV_DIR}..."
     RESTORED=()
     while IFS= read -r -d '' src; do
-        rel="${src#${PREV_DIR}/files/}"
+        rel="${src#"${PREV_DIR}"/files/}"
         dst="/${rel}"
         mkdir -p "$(dirname "$dst")"
         cp -a "$src" "$dst"

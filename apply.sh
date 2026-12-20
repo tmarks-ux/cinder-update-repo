@@ -21,7 +21,7 @@ fi
 echo "Applying Cinder OS update overlay v${VERSION}..."
 
 while IFS= read -r -d '' src_file; do
-    rel_path="${src_file#${OVERLAY_DIR}/}"
+    rel_path="${src_file#"${OVERLAY_DIR}"/}"
 
     # Safety guard: never touch /home/
     if [[ "${rel_path}" == home/* || "${rel_path}" == "home" ]]; then
